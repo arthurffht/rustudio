@@ -3,37 +3,23 @@
 //! large one (the driver allocating and zeroing its memory) costs the
 //! submitting thread tens of milliseconds. A texture taken from here holds
 //! transparent black (all zero) in every mip level, as a new texture does.
-//!
-//! It also keeps whether the device may be used from more than one thread
-//! at all ([`one_gpu_thread`]): not on OpenGL.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-/// Set once a device on the OpenGL backend is made (see [`one_gpu_thread`]).
-static ONE_GPU_THREAD: AtomicBool = AtomicBool::new(false);
+/// OpenGL (`wgpu::Backend::Gl`) serializes every call behind a single
+/// `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`) whose Windows
+/// WGL timeout is 1 s ("Could not lock adapter context"). When set, GPU
+/// prewarming is skipped and GPU resource drops/destroys stay on the calling
+/// thread instead of contending from background threads.
+static SINGLE_THREAD_GPU: AtomicBool = AtomicBool::new(false);
 
-/// Notes the backend of a device just made; `RenderState::create` calls it,
-/// as does anything else that makes a device rustudio draws with.
-pub fn note_backend(backend: wgpu::Backend) {
-    if backend == wgpu::Backend::Gl {
-        ONE_GPU_THREAD.store(true, Ordering::Release);
-    }
+pub fn set_single_thread_gpu(single: bool) {
+    SINGLE_THREAD_GPU.store(single, Ordering::Release);
 }
 
-/// True when the GPU must only be used from the thread that draws: the
-/// OpenGL backend. A GL device is one context that wgpu-hal hands from
-/// thread to thread behind a lock (`gles::AdapterContext`), so work on a
-/// second thread runs no sooner, only takes turns with the frame; and on
-/// Windows that lock panics after waiting one second (wgl.rs
-/// `CONTEXT_LOCK_TIMEOUT_SECS`, "Could not lock adapter context. This is
-/// most-likely a deadlock."), which an Intel HD 4000 compiling a pipeline
-/// or uploading a light grid on another thread outlasts. Code that would
-/// make, write, submit or drop GPU objects on a worker does it on the
-/// calling thread instead when this is set (rustudio-render's
-/// `render_thread` describes the threads involved).
-pub fn one_gpu_thread() -> bool {
-    ONE_GPU_THREAD.load(Ordering::Acquire)
+pub fn single_thread_gpu() -> bool {
+    SINGLE_THREAD_GPU.load(Ordering::Acquire)
 }
 
 /// What a pooled texture is (2D, one layer, one sample).
@@ -72,9 +58,7 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
 }
 
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
-    // (on one GPU thread a prewarm thread only waits for the frame's hold
-    // of the context and then makes the texture as the frame would)
-    if one_gpu_thread() {
+    if single_thread_gpu() || device.adapter_info().backend == wgpu::Backend::Gl {
         return;
     }
     {
@@ -157,26 +141,13 @@ pub fn drop_except(keep: &[Key]) {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    drop_later(gone);
+    drop_gpu_later(gone);
 }
 
-/// Drops `value` (textures, views, bind groups no longer used) on a thread:
-/// freeing a large texture's memory can cost an integrated GPU's driver
-/// tens of milliseconds. On one GPU thread ([`one_gpu_thread`]) `value` is
-/// dropped here: freeing a GPU object there takes the context, and the drop
-/// thread waiting on a frame that holds it for over a second panics.
-/// Values with no GPU objects in them go to [`drop_data_later`].
+/// Drops `value` (CPU data, or GPU objects on multi-threaded backends) on a
+/// thread: freeing a large allocation can cost tens of milliseconds on the
+/// main thread. For values owning `wgpu` handles, use [`drop_gpu_later`].
 pub fn drop_later<T: Send + 'static>(value: T) {
-    if one_gpu_thread() {
-        drop(value);
-        return;
-    }
-    drop_data_later(value);
-}
-
-/// Drops `value` on the drop thread on every backend: only for values that
-/// hold no GPU objects (a multi-MB voxel grid, a scene's inputs).
-pub fn drop_data_later<T: Send + 'static>(value: T) {
     type Job = Box<dyn Send>;
     static DROPPER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
     let mut d = DROPPER.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,9 +167,21 @@ pub fn drop_data_later<T: Send + 'static>(value: T) {
     }
 }
 
+/// Like [`drop_later`], for values owning `wgpu` handles (textures, views,
+/// bind groups): drops on the calling thread when [`single_thread_gpu`] is
+/// active (OpenGL), so `"gpu-drop"` never contends on the GL context lock.
+pub fn drop_gpu_later<T: Send + 'static>(value: T) {
+    if single_thread_gpu() {
+        drop(value);
+    } else {
+        drop_later(value);
+    }
+}
+
 /// Destroys `textures` (and drops `rest`) on the drop thread: `destroy`
 /// frees the memory there, instead of when wgpu next collects resources on
 /// the thread that submits. Only for textures nothing will draw with again.
+/// On single-context backends (OpenGL), runs on the calling thread.
 pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
     struct Destroy(Vec<wgpu::Texture>);
     impl Drop for Destroy {
@@ -208,7 +191,7 @@ pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
             }
         }
     }
-    drop_later((Destroy(textures), rest));
+    drop_gpu_later((Destroy(textures), rest));
 }
 
 /// What the window painter runs before it touches the queue: rustudio's
@@ -223,5 +206,36 @@ pub fn set_before_paint(f: fn()) {
 pub(crate) fn before_paint() {
     if let Some(f) = BEFORE_PAINT.get() {
         f();
+    }
+}
+
+/// Secondary viewports whose content is unchanged on the current frame and
+/// should skip GPU render + swapchain present (retaining the compositor's last
+/// committed image while still draining any `textures_delta`).
+#[cfg(feature = "winit")]
+static SKIP_VIEWPORTS: Mutex<Vec<egui::ViewportId>> = Mutex::new(Vec::new());
+
+/// Requests that the next `paint_and_update_textures` call for `viewport_id`
+/// skip GPU rendering and swapchain presentation (non-root viewports only,
+/// after at least two frames have been presented at the current size).
+#[cfg(feature = "winit")]
+pub fn skip_viewport_present(viewport_id: egui::ViewportId) {
+    if viewport_id == egui::ViewportId::ROOT {
+        return;
+    }
+    let mut list = SKIP_VIEWPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&viewport_id) {
+        list.push(viewport_id);
+    }
+}
+
+#[cfg(feature = "winit")]
+pub(crate) fn take_skip_viewport_present(viewport_id: egui::ViewportId) -> bool {
+    let mut list = SKIP_VIEWPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = list.iter().position(|id| *id == viewport_id) {
+        list.swap_remove(pos);
+        true
+    } else {
+        false
     }
 }
